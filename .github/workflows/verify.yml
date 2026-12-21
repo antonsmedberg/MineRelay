@@ -5,39 +5,32 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        java: ['25', '27']
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: ${{ matrix.java }}
-      - run: ./mvnw --batch-mode --no-transfer-progress clean verify
-      - run: ./scripts/check-node.sh
+          java-version: '27'
+      - name: Test on Java 27
+        run: |
+          ./mvnw --batch-mode --no-transfer-progress clean verify
+          ./scripts/check-node.sh
 
-  deliver:
-    name: Verify packaged application and deliver candidate
-    needs: test
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'
-      - run: ./mvnw --batch-mode --no-transfer-progress clean verify
-      - run: ./scripts/check-node.sh
+      - name: Test and package on Java 25
+        run: |
+          ./mvnw --batch-mode --no-transfer-progress clean verify
+          ./scripts/check-node.sh
+
       - name: Checksum the tested application
         working-directory: target
         run: sha256sum minerelay-1.0.0-cli.jar > minerelay-1.0.0-cli.jar.sha256

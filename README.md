@@ -2,47 +2,33 @@
 
 [![Verify](https://github.com/antonsmedberg/MineRelay/actions/workflows/verify.yml/badge.svg)](https://github.com/antonsmedberg/MineRelay/actions/workflows/verify.yml)
 
-**Kotlin gateway for underground equipment telemetry** · Kotlin 2.5 · C17 · JVM 25 · H2
+I wrote MineRelay in Kotlin to keep sensor readings on disk during network outages. My example is a conveyor in an underground mine. A small [C program](node/sample.c) simulates the bearing sensor, so you can try it on a laptop.
 
-A conveyor bearing reports its temperature and vibration while the uplink is down. MineRelay validates the sensor frame, saves it locally and forwards it when the connection returns. If the server commits a reading but the acknowledgement never arrives, the gateway can safely send the same frame again.
+The part I wanted to get right was **when to delete a reading**. If the connection drops after the server saves it, the gateway has no way to tell what happened. I keep the reading until [SensorLedger](https://github.com/antonsmedberg/SensorLedger) confirms it has the same data.
 
-```mermaid
-flowchart LR
-    A["C sensor"] -->|"28 bytes"| B["Kotlin decoder"]
-    B --> C[("Disk queue")]
-    C -->|"PUT"| D["SensorLedger"]
-    D -->|"201 or 204"| E["Remove from queue"]
-    D -->|"Conflict"| F["Keep for review"]
-```
+## Try it offline
 
-[Sensor encoder](node/frame.c) · [Kotlin API](src/main/kotlin/eu/smedberg/minerelay) · [Protocol and design](docs/design.md) · [Java backend](https://github.com/antonsmedberg/SensorLedger)
-
-## Try a disconnected gateway
-
-Use JDK 25, Bash and a C17 compiler with UBSan support on macOS or Linux. The Maven wrapper downloads the build tools. Run from the repository root.
+From this checkout, run these commands with JDK 25, Bash and a C17 compiler that supports UBSan, such as Clang or GCC.
 
 ```sh
 ./mvnw clean verify
 ./scripts/check-node.sh
-jar=target/minerelay-1.0.0-cli.jar
-java -jar "$jar" enqueue < target/example.frame
-java -jar "$jar" status
 ```
 
-Expect `SAVED` and `Depth(pending=1, quarantined=0)` on a fresh queue. Repeat the enqueue command to see `DUPLICATE`. Each command opens the same file-backed queue in `./data`.
+The script feeds the same 28-byte sample to two separate runs of the gateway. A fresh process then checks the queue.
 
-To see reconnection, replay and a server restart in an isolated sandbox, run the [two-project demo](https://github.com/antonsmedberg/SensorLedger#run-the-system). For a running local backend, set the same `LEDGER_INGEST_TOKEN` in the gateway process and run `java -jar "$jar" flush`. The default origin is `http://127.0.0.1:8080`. Remote origins require HTTPS.
-
-## Use the library
-
-```kotlin
-val frame = Frame.decode(bytes)
-Outbox.open().use { outbox ->
-    val result = outbox.enqueue(frame)
-    check(result == Enqueued.SAVED || result == Enqueued.DUPLICATE)
-}
+```text
+SAVED
+DUPLICATE
+1 pending, 0 quarantined
 ```
 
-The [tests](src/test/kotlin/eu/smedberg/minerelay) exercise queue capacity, recovery after a failed send, redirects, 2,000 seeded round trips and every single-bit change in the reference frame. GitHub Actions checks JDKs 25 and 27, compiles the C encoder with strict warnings and runs its tests with undefined behavior checks. Successful builds on main deliver a runnable JAR and SHA-256 checksum as a workflow artifact.
+The sample survived a restart and took up just one row. The script uses a temporary database and leaves the sample in `target/example.frame`.
 
-This independent portfolio project uses simulated readings. The C encoder runs on the host. A physical sensor bus, industrial gateway and underground radio link remain untested. The example has no machine control path.
+## How the queue works
+
+I use a local H2 file so the gateway can start without a database server. Each reading has an asset ID and a sample number. I use that pair to spot retries, then compare the bytes to catch two different readings with the same number.
+
+If the network drops halfway through a batch, the gateway keeps the first unconfirmed reading and everything after it. [This test](src/test/kotlin/eu/smedberg/minerelay/OutboxTest.kt) sends samples 7, 8 and 9, interrupts delivery at 8 and checks that only 8 and 9 go out on the next attempt.
+
+[Queue code](src/main/kotlin/eu/smedberg/minerelay/Outbox.kt) · [Frame format and CLI](docs/design.md) · [Run the outage demo with the Java API](https://github.com/antonsmedberg/SensorLedger#run-the-system)
