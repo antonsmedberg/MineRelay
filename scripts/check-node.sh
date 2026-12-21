@@ -10,5 +10,14 @@ target/sample > target/example.frame
 jar="$PWD/target/minerelay-1.0.0-cli.jar"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-(cd "$work"; java -jar "$jar" enqueue) < target/example.frame | grep -Fx SAVED
-(cd "$work"; java -jar "$jar" status) | grep -Fx 'Depth(pending=1, quarantined=0)'
+frame="$PWD/target/example.frame"
+cd "$work"
+
+java -jar "$jar" enqueue < "$frame" | grep -Fx SAVED
+java -jar "$jar" enqueue < "$frame" | grep -Fx DUPLICATE
+if java -jar "$jar" enqueue < /dev/null 2> error.log; then
+    echo "An empty frame should have failed" >&2
+    exit 1
+fi
+grep -q '28-byte sensor frame' error.log
+java -jar "$jar" status | grep -Fx '1 pending, 0 quarantined'

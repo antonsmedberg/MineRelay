@@ -71,6 +71,34 @@ class OutboxTest {
     }
 
     @Test
+    fun `resubmitting a quarantined frame must not report a queued duplicate`() = queue().use { outbox ->
+        outbox.enqueue(sample)
+        outbox.flush({ Delivery.REJECTED })
+
+        assertEquals(Enqueued.QUARANTINED, outbox.enqueue(sample))
+        assertEquals(Enqueued.CONFLICT, outbox.enqueue(sample.copy(vibrationUmPerS = 3000)))
+        assertEquals(listOf(sample), outbox.quarantined())
+        assertEquals(Depth(0, 1), outbox.depth())
+    }
+
+    @Test
+    fun `a connection loss halfway through a batch leaves only unconfirmed samples`() = queue().use { outbox ->
+        for (sequence in 7L..9L) outbox.enqueue(sample.copy(sequence = sequence))
+        val batch = outbox.flush({
+            if (it.sequence == 7L) Delivery.ACKNOWLEDGED else Delivery.RETRY_LATER
+        })
+        assertEquals(Batch(1, 0, Delivery.RETRY_LATER), batch)
+
+        val retried = mutableListOf<Long>()
+        outbox.flush({
+            retried.add(it.sequence)
+            Delivery.ACKNOWLEDGED
+        })
+        assertEquals(listOf(8L, 9L), retried)
+        assertEquals(Depth(0, 0), outbox.depth())
+    }
+
+    @Test
     fun `bounded batches preserve arrival order even if readings are late`() = queue().use { q ->
         listOf(9L, 7L, 8L).forEach { q.enqueue(sample.copy(sequence = it)) }
         val received = mutableListOf<Long>()

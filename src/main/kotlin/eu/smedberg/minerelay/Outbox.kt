@@ -4,12 +4,12 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.util.concurrent.atomic.AtomicBoolean
 
-enum class Enqueued { SAVED, DUPLICATE, CONFLICT, FULL }
+enum class Enqueued { SAVED, DUPLICATE, CONFLICT, QUARANTINED, FULL }
 
-data class Pending(val id: Long, val frame: Frame)
+internal data class Pending(val id: Long, val frame: Frame)
 data class Depth(val pending: Int, val quarantined: Int)
 
-/** One owner per gateway. H2 commits each transition separately, never around a network call. */
+/** Share one instance per queue. Each write commits before the next network call. */
 class Outbox private constructor(private val db: Connection, private val capacity: Int) : AutoCloseable {
     private val draining = AtomicBoolean()
 
@@ -30,7 +30,7 @@ class Outbox private constructor(private val db: Connection, private val capacit
                     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                     asset BIGINT NOT NULL,
                     seq_no BIGINT NOT NULL,
-                    frame BINARY(28) NOT NULL,
+                    frame BINARY(${Frame.SIZE}) NOT NULL,
                     rejected BOOLEAN NOT NULL DEFAULT FALSE,
                     UNIQUE(asset, seq_no)
                 )
@@ -41,17 +41,9 @@ class Outbox private constructor(private val db: Connection, private val capacit
 
     @Synchronized
     fun enqueue(frame: Frame): Enqueued {
-        val existing = db.prepareStatement("SELECT frame FROM outbox WHERE asset = ? AND seq_no = ?").use {
-            it.setLong(1, frame.asset)
-            it.setLong(2, frame.sequence)
-            it.executeQuery().use { rows -> if (rows.next()) rows.getBytes(1) else null }
-        }
         val bytes = frame.encode()
-        if (existing != null) {
-            return if (existing.contentEquals(bytes)) Enqueued.DUPLICATE else Enqueued.CONFLICT
-        }
-        val count = depth()
-        if (count.pending + count.quarantined >= capacity) return Enqueued.FULL
+        existingStatus(frame, bytes)?.let { return it }
+        if (isFull()) return Enqueued.FULL
         db.prepareStatement("INSERT INTO outbox (asset, seq_no, frame) VALUES (?, ?, ?)").use {
             it.setLong(1, frame.asset)
             it.setLong(2, frame.sequence)
@@ -59,6 +51,29 @@ class Outbox private constructor(private val db: Connection, private val capacit
             check(it.executeUpdate() == 1)
         }
         return Enqueued.SAVED
+    }
+
+    private fun existingStatus(frame: Frame, bytes: ByteArray): Enqueued? {
+        val lookup = "SELECT frame, rejected FROM outbox WHERE asset = ? AND seq_no = ?"
+        db.prepareStatement(lookup).use { query ->
+            query.setLong(1, frame.asset)
+            query.setLong(2, frame.sequence)
+            query.executeQuery().use { row ->
+                return when {
+                    !row.next() -> null
+                    !bytes.contentEquals(row.getBytes("frame")) -> Enqueued.CONFLICT
+                    row.getBoolean("rejected") -> Enqueued.QUARANTINED
+                    else -> Enqueued.DUPLICATE
+                }
+            }
+        }
+    }
+
+    private fun isFull(): Boolean = db.createStatement().use { statement ->
+        statement.executeQuery("SELECT COUNT(*) FROM outbox").use { rows ->
+            check(rows.next())
+            rows.getInt(1) >= capacity
+        }
     }
 
     @Synchronized
@@ -70,7 +85,6 @@ class Outbox private constructor(private val db: Connection, private val capacit
         }
     }
 
-    /** Read-only inspection. The operator keeps the original evidence for reconciliation. */
     @Synchronized
     fun quarantined(): List<Frame> = db.createStatement().use { statement ->
         statement.executeQuery("SELECT frame FROM outbox WHERE rejected ORDER BY id").use { rows ->
